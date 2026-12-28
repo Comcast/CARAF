@@ -19,7 +19,8 @@ def sanitize_csv_value(value):
         return value
 
     # Check for dangerous characters after leading whitespace/control chars.
-    normalized = value.lstrip(LEADING_IGNORABLE_CHARS)
+    normalized = value.lstrip()
+    normalized = normalized.lstrip(LEADING_IGNORABLE_CHARS).lstrip()
 
     if normalized and normalized[0] in DANGEROUS_PREFIXES:
         return "'" + value
