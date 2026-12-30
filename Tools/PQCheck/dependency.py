@@ -27,6 +27,7 @@ import subprocess
 import csv
 import io
 import glob
+from csv_sanitizer import sanitize_csv_row
 from html import escape
 from openai import AzureOpenAI
 
@@ -700,13 +701,15 @@ dependency_bp = Blueprint("dependency_bp", __name__)
 def _dependency_csv(payload):
         out = io.StringIO()
         writer = csv.writer(out)
-        writer.writerow(["section", "name", "value1", "value2", "value3"])
+        def write_safe_row(row):
+            writer.writerow(sanitize_csv_row(row))
+        write_safe_row(["section", "name", "value1", "value2", "value3"])
 
         for d in payload.get("dependencies", []):
-                writer.writerow(["dependencies", d.get("name", ""), d.get("version", ""), "", ""])
+                write_safe_row(["dependencies", d.get("name", ""), d.get("version", ""), "", ""])
 
         for c in payload.get("crypto_dependencies", []):
-                writer.writerow([
+                write_safe_row([
                         "crypto_dependencies",
                         c.get("name", ""),
                         c.get("normalized", ""),
@@ -715,14 +718,14 @@ def _dependency_csv(payload):
                 ])
 
         for m in payload.get("maintenance", []):
-                writer.writerow([
+                write_safe_row([
                         "maintenance",
                         m.get("repo", ""),
                         m.get("rating", ""),
                         m.get("category", ""),
                         m.get("last_push", "")
                 ])
-                writer.writerow([
+                write_safe_row([
                         "maintenance_ai",
                         m.get("repo", ""),
                         m.get("ai_assessment", ""),
@@ -730,7 +733,7 @@ def _dependency_csv(payload):
                         ""
                 ])
 
-        writer.writerow([
+        write_safe_row([
                 "dependency_migration_advice",
                 "summary",
                 payload.get("dependency_migration_advice", ""),
