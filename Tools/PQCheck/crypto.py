@@ -27,6 +27,7 @@ from openai import AzureOpenAI
 import json
 import csv
 import io
+from csv_sanitizer import sanitize_csv_row
 from html import escape
 from urllib.parse import urlparse
 
@@ -984,8 +985,9 @@ crypto_bp = Blueprint("crypto_bp", __name__)
 def _crypto_csv(result):
         out = io.StringIO()
         writer = csv.writer(out)
-
-        writer.writerow(["section", "field", "value"])
+        def write_safe_row(row):
+            writer.writerow(sanitize_csv_row(row))
+        write_safe_row(["section", "field", "value"])
 
         scalar_fields = [
                 "repo", "rating", "last_push", "latest_release", "contributors",
@@ -994,30 +996,30 @@ def _crypto_csv(result):
         ]
 
         for key in scalar_fields:
-                writer.writerow(["summary", key, result.get(key, "")])
+                write_safe_row(["summary", key, result.get(key, "")])
 
         for dep in result.get("dependencies", []):
-                writer.writerow([
+                write_safe_row([
                         "dependencies",
                         dep.get("name", ""),
                         dep.get("version", "")
                 ])
 
         for cdep in result.get("crypto_dependencies", []):
-                writer.writerow([
+                write_safe_row([
                         "crypto_dependencies",
                         cdep.get("name", ""),
                         json.dumps(cdep, ensure_ascii=True)
                 ])
 
         for metric, meta in (result.get("metric_sources", {}) or {}).items():
-            writer.writerow([
+            write_safe_row([
                 "metric_sources",
                 metric,
                 f"source={meta.get('source', '')}; confidence={meta.get('confidence', '')}"
             ])
 
-        writer.writerow(["ai", "assessment", result.get("ai_assessment", "")])
+        write_safe_row(["ai", "assessment", result.get("ai_assessment", "")])
 
         return out.getvalue()
 
