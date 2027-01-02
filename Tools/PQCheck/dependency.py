@@ -27,9 +27,12 @@ import subprocess
 import csv
 import io
 import glob
+import logging
 from csv_sanitizer import sanitize_csv_row
 from html import escape
 from openai import AzureOpenAI
+
+logger = logging.getLogger(__name__)
 
 API = "https://api.github.com"
 
@@ -297,6 +300,23 @@ def run_sbom(repo):
     return deps
 
 
+def _is_within_repo(repo_path, path):
+    """True if path resolves (following symlinks) to a location inside repo_path."""
+    root = os.path.realpath(repo_path)
+    real = os.path.realpath(path)
+    inside = real == root or real.startswith(root + os.sep)
+    if not inside:
+        logger.warning("Rejected path outside repository: %s -> %s", path, real)
+    return inside
+
+
+def _safe_open(repo_path, path, *args, **kwargs):
+    """open() that refuses paths whose symlink-resolved target is outside repo_path."""
+    if not _is_within_repo(repo_path, path):
+        raise PermissionError(f"Path resolves outside repository: {path}")
+    return open(os.path.realpath(path), *args, **kwargs)
+
+
 def detect_pip_dependencies(repo_path):
     deps = []
     seen = set()
@@ -308,12 +328,11 @@ def detect_pip_dependencies(repo_path):
 
     def _read_lines_with_fallback(path):
         # Validate file path to prevent path traversal
-        file_path_abs = os.path.abspath(path)
-        if not file_path_abs.startswith(repo_path_abs + os.sep) and file_path_abs != repo_path_abs:
+        if not _is_within_repo(repo_path_abs, path):
             return []
-        
+
         # Some repos store requirements files as UTF-16 (e.g. webmcp).
-        with open(path, "rb") as bf:
+        with open(os.path.realpath(path), "rb") as bf:
             raw = bf.read()
 
         encodings = ["utf-8-sig", "utf-16", "utf-16le", "utf-16be", "latin-1"]
@@ -339,9 +358,8 @@ def detect_pip_dependencies(repo_path):
     req_files = set()
     for pat in patterns:
         for f in glob.glob(os.path.join(repo_path_abs, pat)):
-            file_path_abs = os.path.abspath(f)
-            if file_path_abs.startswith(repo_path_abs + os.sep) or file_path_abs == repo_path_abs:
-                req_files.add(file_path_abs)
+            if _is_within_repo(repo_path_abs, f):
+                req_files.add(os.path.abspath(f))
 
     for req_file in sorted(req_files):
         for line in _read_lines_with_fallback(req_file):
@@ -370,7 +388,7 @@ def detect_pyproject_dependencies(repo_path):
     if not os.path.exists(fpath):
         return deps
     try:
-        with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+        with _safe_open(repo_path, fpath, "r", encoding="utf-8", errors="ignore") as f:
             text = f.read()
 
         # [project] dependencies = ["foo>=1.0", ...]
@@ -407,21 +425,22 @@ def detect_github_actions(repo_path):
 
     workflow_dir = os.path.join(repo_path, ".github", "workflows")
 
-    if not os.path.exists(workflow_dir):
+    if not os.path.exists(workflow_dir) or not _is_within_repo(repo_path, workflow_dir):
         return actions
 
     for file in os.listdir(workflow_dir):
         if file.endswith(".yml") or file.endswith(".yaml"):
-            with open(os.path.join(workflow_dir, file), "r", encoding="utf-8", errors="ignore") as f:
-                text = f.read()
+            try:
+                with _safe_open(repo_path, os.path.join(workflow_dir, file), "r", encoding="utf-8", errors="ignore") as f:
+                    text = f.read()
+            except OSError:
+                continue
 
-                matches = re.findall(r'uses:\s*([^\s@]+)', text)
-
-                for m in matches:
-                    actions.append({
-                        "name": m,
-                        "version": "GitHub Action"
-                    })
+            for m in re.findall(r'uses:\s*([^\s@]+)', text):
+                actions.append({
+                    "name": m,
+                    "version": "GitHub Action"
+                })
 
     return actions
 
@@ -432,7 +451,7 @@ def detect_go_dependencies(repo_path):
     if not os.path.exists(go_mod):
         return deps
     try:
-        with open(go_mod, "r", encoding="utf-8", errors="ignore") as f:
+        with _safe_open(repo_path, go_mod, "r", encoding="utf-8", errors="ignore") as f:
             text = f.read()
         # Matches both single-line `require foo v1.0` and entries inside require(...) blocks
         skip = {"module", "go", "toolchain", "require"}
@@ -452,7 +471,7 @@ def detect_setup_dependencies(repo_path):
     setup_py = os.path.join(repo_path, "setup.py")
     if os.path.exists(setup_py):
         try:
-            with open(setup_py, "r", encoding="utf-8", errors="ignore") as f:
+            with _safe_open(repo_path, setup_py, "r", encoding="utf-8", errors="ignore") as f:
                 text = f.read()
             for block in re.findall(r'install_requires\s*=\s*\[(.*?)\]', text, re.DOTALL):
                 for pkg_str in re.findall(r'["\']([^"\']+)["\']', block):
@@ -465,7 +484,7 @@ def detect_setup_dependencies(repo_path):
     setup_cfg = os.path.join(repo_path, "setup.cfg")
     if os.path.exists(setup_cfg):
         try:
-            with open(setup_cfg, "r", encoding="utf-8", errors="ignore") as f:
+            with _safe_open(repo_path, setup_cfg, "r", encoding="utf-8", errors="ignore") as f:
                 text = f.read()
             m = re.search(r'install_requires\s*=\s*((?:\n[ \t]+\S.*)+)', text)
             if m:
@@ -488,7 +507,7 @@ def detect_pipfile_dependencies(repo_path):
     if not os.path.exists(pipfile):
         return deps
     try:
-        with open(pipfile, "r", encoding="utf-8", errors="ignore") as f:
+        with _safe_open(repo_path, pipfile, "r", encoding="utf-8", errors="ignore") as f:
             text = f.read()
         for section in re.findall(r'\[(?:dev-)?packages\](.*?)(?=\n\[|\Z)', text, re.DOTALL):
             for pkg in re.findall(r'^([a-zA-Z0-9_\-\.]+)\s*=', section, re.MULTILINE):
@@ -510,7 +529,7 @@ def detect_conda_dependencies(repo_path):
         if not os.path.exists(fpath):
             continue
         try:
-            with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+            with _safe_open(repo_path, fpath, "r", encoding="utf-8", errors="ignore") as f:
                 text = f.read()
             section = re.search(r'dependencies:(.*?)(?=\n\w|\Z)', text, re.DOTALL)
             if section:
@@ -535,7 +554,7 @@ def detect_npm_dependencies(repo_path):
     if not os.path.exists(pkg_file):
         return deps
     try:
-        with open(pkg_file, "r", encoding="utf-8", errors="ignore") as f:
+        with _safe_open(repo_path, pkg_file, "r", encoding="utf-8", errors="ignore") as f:
             data = json.load(f)
         for section in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]:
             for pkg_name, version in data.get(section, {}).items():
@@ -552,7 +571,7 @@ def detect_cargo_dependencies(repo_path):
     if not os.path.exists(cargo_file):
         return deps
     try:
-        with open(cargo_file, "r", encoding="utf-8", errors="ignore") as f:
+        with _safe_open(repo_path, cargo_file, "r", encoding="utf-8", errors="ignore") as f:
             text = f.read()
         for section in re.findall(
             r'\[(?:dev-|build-)?dependencies(?:\.[^\]]+)?\](.*?)(?=\n\[|\Z)', text, re.DOTALL
@@ -571,7 +590,7 @@ def detect_maven_dependencies(repo_path):
         if ".git" in pom_file:
             continue
         try:
-            with open(pom_file, "r", encoding="utf-8", errors="ignore") as f:
+            with _safe_open(repo_path, pom_file, "r", encoding="utf-8", errors="ignore") as f:
                 text = f.read()
             for m in re.finditer(
                 r'<dependency>.*?<groupId>(.*?)</groupId>.*?<artifactId>(.*?)</artifactId>'
@@ -599,7 +618,7 @@ def detect_nuget_dependencies(repo_path):
         if ".git" in fpath:
             continue
         try:
-            with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+            with _safe_open(repo_path, fpath, "r", encoding="utf-8", errors="ignore") as f:
                 text = f.read()
             for m in re.finditer(
                 r'<PackageReference\s+Include="([^"]+)"\s+Version="([^"]+)"', text, re.IGNORECASE
@@ -611,7 +630,7 @@ def detect_nuget_dependencies(repo_path):
         if ".git" in fpath:
             continue
         try:
-            with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+            with _safe_open(repo_path, fpath, "r", encoding="utf-8", errors="ignore") as f:
                 text = f.read()
             for m in re.finditer(
                 r'<package\s+id="([^"]+)"\s+version="([^"]+)"', text, re.IGNORECASE
@@ -629,7 +648,7 @@ def detect_ruby_dependencies(repo_path):
     if not os.path.exists(gemfile):
         return deps
     try:
-        with open(gemfile, "r", encoding="utf-8", errors="ignore") as f:
+        with _safe_open(repo_path, gemfile, "r", encoding="utf-8", errors="ignore") as f:
             for line in f:
                 line = line.strip()
                 if line.startswith("#"):
@@ -647,7 +666,7 @@ def detect_nim_dependencies(repo_path):
     deps = []
     for fpath in glob.glob(os.path.join(repo_path, "*.nimble")):
         try:
-            with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+            with _safe_open(repo_path, fpath, "r", encoding="utf-8", errors="ignore") as f:
                 for line in f:
                     line = line.strip()
                     m = re.match(r'requires\s+"([^"]+)', line)
